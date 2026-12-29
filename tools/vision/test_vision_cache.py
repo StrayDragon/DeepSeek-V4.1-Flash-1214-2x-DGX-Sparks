@@ -453,5 +453,89 @@ class VisionAdaptiveTokensTests(unittest.TestCase):
         self.assertEqual(len(enc), enc_before)
 
 
+class VisionPressureAndDiskCacheTests(unittest.TestCase):
+    def _wire_stubs(self, mod, blob_size=256 << 10, rows=8):
+        encode_calls = []
+        mod.fetch = lambda rec: rec["raw"]
+        mod.measure = lambda raw: (None, _FakeTypes(rows), (1, 1, 2, 4))
+
+        def fake_encode(_patches, _types, grid):
+            encode_calls.append(len(encode_calls) + 1)
+            payload = bytes([encode_calls[-1] & 0xFF]) * blob_size
+            return _FakeSpan(rows, payload), grid
+
+        mod.encode = fake_encode
+        mod.torch.cuda.synchronize = lambda: None
+        mod.torch.cuda.empty_cache = lambda: None
+        return encode_calls
+
+    def test_soft_pressure_shrinks_lru_without_wiping_and_hard_floor_clears(self):
+        mod = _load_encoder([
+            "--model", str(ENCODER_PATH.parent),
+            "--cache-mib", "2",
+            "--cache-min-free-mib", "2000",
+        ])
+        self._wire_stubs(mod, blob_size=300 << 10, rows=8)
+        mod._mem_avail_mib = lambda: 3000  # healthy (> 2000)
+
+        mod.handle({"images": [{"raw": b"a"}, {"raw": b"b"}, {"raw": b"c"}]})
+        self.assertEqual(len(mod._cache), 3)
+
+        # Soft pressure (between hard_floor=1000 and min_free=2000): shrinks LRU instead of wiping all
+        mod._mem_avail_mib = lambda: 1500
+        mod.handle({"images": [{"raw": b"d"}]})
+        self.assertGreaterEqual(len(mod._cache), 1)
+        self.assertIn(hashlib.sha256(b"d").digest(), mod._cache)
+        self.assertLess(len(mod._cache), 4)
+
+        # Hard pressure (< 1000 MiB): clears RAM cache cleanly
+        mod._mem_avail_mib = lambda: 800
+        mod.handle({"images": [{"raw": b"e"}]})
+        self.assertEqual(len(mod._cache), 0)
+        self.assertEqual(mod._cache_bytes, 0)
+
+    def test_nvme_disk_cache_persists_across_ram_clear_and_evicts_lru(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            mod = _load_encoder([
+                "--model", str(ENCODER_PATH.parent),
+                "--cache-mib", "0",
+                "--disk-cache-dir", td,
+                "--disk-cache-mib", "1",
+            ])
+            enc = self._wire_stubs(mod, blob_size=400 << 10, rows=8)
+
+            out1, b1 = mod.handle({"images": [{"raw": b"img1"}]})
+            self.assertEqual(len(enc), 1)
+            self.assertEqual(len(mod._cache), 0)  # RAM cache disabled, disk cache active
+
+            # Second call must hit NVMe disk cache with zero ViT encode calls
+            out2, b2 = mod.handle({"images": [{"raw": b"img1"}]})
+            self.assertEqual(len(enc), 1)
+            self.assertEqual(b1, b2)
+            self.assertEqual(out1[0]["hash"], out2[0]["hash"])
+
+            # Add img2 (800 KiB total <= 1 MiB) and img3 (evicts oldest img1 on disk)
+            mod.handle({"images": [{"raw": b"img2"}]})
+            self.assertEqual(len(enc), 2)
+            # Ensure distinct mtime order so img1 is unambiguously oldest
+            p1 = mod._disk_cache_path(hashlib.sha256(b"img1").digest())
+            p2 = mod._disk_cache_path(hashlib.sha256(b"img2").digest())
+            os.utime(p1, (1000, 1000))
+            os.utime(p2, (2000, 2000))
+
+            mod.handle({"images": [{"raw": b"img3"}]})
+            self.assertEqual(len(enc), 3)
+            self.assertFalse(p1.exists())
+            self.assertTrue(p2.exists())
+            self.assertTrue(mod._disk_cache_path(hashlib.sha256(b"img3").digest()).exists())
+
+            # Corrupt disk file is silently discarded and re-encoded
+            p2.write_bytes(b"BAD")
+            mod.handle({"images": [{"raw": b"img2"}]})
+            self.assertEqual(len(enc), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

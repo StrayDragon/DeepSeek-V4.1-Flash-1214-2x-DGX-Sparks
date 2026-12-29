@@ -58,6 +58,23 @@ p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
 p.add_argument("--cache-mib", type=int, default=int(os.environ.get("VISION_EMBED_CACHE_MIB") or "0"))  # 0: disable CPU LRU
 p.add_argument(
+    "--cache-min-free-mib",
+    type=int,
+    default=int(os.environ.get("VISION_CACHE_MIN_FREE_MIB") or "1536"),
+    help="minimum MemAvailable MiB to keep full CPU embedding cache (gradual LRU shrink below, clear below half)",
+)
+p.add_argument(
+    "--disk-cache-dir",
+    default=os.environ.get("VISION_EMBED_DISK_DIR", ""),
+    help="optional NVMe directory for persistent BF16 vision embedding cache (zero unified-RAM overhead)",
+)
+p.add_argument(
+    "--disk-cache-mib",
+    type=int,
+    default=int(os.environ.get("VISION_EMBED_DISK_CACHE_MIB") or "0"),
+    help="max MiB of persistent NVMe vision embedding cache (0 disables)",
+)
+p.add_argument(
     "--adaptive-tokens",
     action="store_true",
     default=os.environ.get("VISION_ADAPTIVE_TOKENS", "0") == "1",
@@ -112,6 +129,11 @@ _last = time.monotonic()
 _cache = OrderedDict()  # sha256 digest (or (digest, cap) when adaptive) -> (rows, hash_u64, grid, bf16_bytes)
 _cache_bytes = 0
 _cache_max_bytes = max(0, a.cache_mib) << 20
+_cache_min_free_mib = max(0, a.cache_min_free_mib)
+_disk_cache_dir = Path(a.disk_cache_dir) if a.disk_cache_dir and a.disk_cache_mib > 0 else None
+_disk_cache_max_bytes = (max(0, a.disk_cache_mib) << 20) if _disk_cache_dir is not None else 0
+_DISK_CACHE_MAGIC = b"TFVEC1\x00\x00"  # 8B magic + <I rows, <Q hash_u64, <4I grid (36B header)
+_DISK_CACHE_HDR = struct.Struct("<8sIQ4I")
 _MIN_IMAGE_TOKENS = 4  # 1x1 aligner grid: 1 * (1 + 1) + 2
 
 
@@ -133,6 +155,94 @@ def _mem_avail_mib():
     return 999999
 
 
+def _disk_cache_path(key):
+    if _disk_cache_dir is None:
+        return None
+    if isinstance(key, tuple):
+        digest, cap = key
+        name = f"{digest.hex()}_cap{cap}.vec"
+    else:
+        name = f"{key.hex()}.vec"
+    return _disk_cache_dir / name
+
+
+def _disk_cache_get(key):
+    """Read a cached BF16 embedding from NVMe disk cache if present and valid (caller holds `_lock`)."""
+    path = _disk_cache_path(key)
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = path.read_bytes()
+        if len(data) < _DISK_CACHE_HDR.size:
+            path.unlink(missing_ok=True)
+            return None
+        magic, rows, hash_u64, g0, g1, g2, g3 = _DISK_CACHE_HDR.unpack_from(data, 0)
+        blob = data[_DISK_CACHE_HDR.size:]
+        if magic != _DISK_CACHE_MAGIC or rows <= 0 or len(blob) == 0:
+            path.unlink(missing_ok=True)
+            return None
+        try:
+            os.utime(path, None)  # bump mtime for LRU eviction
+        except OSError:
+            pass
+        return (rows, hash_u64, (g0, g1, g2, g3), blob)
+    except OSError:
+        return None
+
+
+def _disk_cache_evict_if_needed(incoming_bytes: int):
+    if _disk_cache_dir is None or _disk_cache_max_bytes <= 0:
+        return
+    try:
+        entries = []
+        total = 0
+        for p in _disk_cache_dir.glob("*.vec"):
+            try:
+                st = p.stat()
+                entries.append((st.st_mtime, st.st_size, p))
+                total += st.st_size
+            except OSError:
+                continue
+        if total + incoming_bytes <= _disk_cache_max_bytes:
+            return
+        entries.sort(key=lambda x: x[0])  # oldest mtime first
+        for _, sz, p in entries:
+            if total + incoming_bytes <= _disk_cache_max_bytes:
+                break
+            try:
+                p.unlink(missing_ok=True)
+                total -= sz
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _disk_cache_put(key, entry):
+    """Persist an encoded BF16 embedding atomically to NVMe disk cache (caller holds `_lock`)."""
+    path = _disk_cache_path(key)
+    if path is None or _disk_cache_max_bytes <= 0:
+        return
+    rows, hash_u64, g, blob = entry
+    total_size = _DISK_CACHE_HDR.size + len(blob)
+    if total_size > _disk_cache_max_bytes:
+        return
+    try:
+        _disk_cache_dir.mkdir(parents=True, exist_ok=True)
+        _disk_cache_evict_if_needed(total_size)
+        hdr = _DISK_CACHE_HDR.pack(_DISK_CACHE_MAGIC, rows, hash_u64, g[0], g[1], g[2], g[3])
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            with open(tmp, "wb") as f:
+                f.write(hdr)
+                f.write(blob)
+            os.replace(tmp, path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _cache_put(key, entry):
     """Store an encoded image span in the bounded CPU LRU cache (caller holds `_lock`)."""
     global _cache_bytes
@@ -141,9 +251,20 @@ def _cache_put(key, entry):
     size = len(entry[3])
     if size > _cache_max_bytes:
         return
-    if _mem_avail_mib() < 4096:
-        _cache_clear()
-        return
+    if _cache_min_free_mib > 0:
+        avail_mib = _mem_avail_mib()
+        hard_floor_mib = max(512, _cache_min_free_mib // 2)
+        if avail_mib < hard_floor_mib:
+            _cache_clear()
+            return
+        if avail_mib < _cache_min_free_mib:
+            # Soft pressure: halve the retained LRU budget instead of wiping all warm entries.
+            soft_cap = max(size, _cache_bytes // 2)
+            while _cache and _cache_bytes + size > soft_cap:
+                _, ev = _cache.popitem(last=False)
+                _cache_bytes -= len(ev[3])
+            if _cache_bytes + size > _cache_max_bytes:
+                return
     old = _cache.pop(key, None)
     if old is not None:
         _cache_bytes -= len(old[3])
@@ -457,18 +578,25 @@ def handle(req):
                 h = hashlib.sha256(raw).digest()
                 cache_key = (h, adaptive_cap) if adaptive_cap is not None else h
                 cached = _cache.get(cache_key) if _cache_max_bytes > 0 else None
+                cache_src = "cached"
+                if cached is None and _disk_cache_max_bytes > 0:
+                    cached = _disk_cache_get(cache_key)
+                    if cached is not None:
+                        cache_src = "disk-cached"
+                        _cache_put(cache_key, cached)
                 if cached is not None:
                     rows, hash_u64, g, blob = cached
                     total += rows
                     if total > limit:
                         raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                                           % (limit, k, len(recs), total))
-                    _cache.move_to_end(cache_key)
+                    if cache_key in _cache:
+                        _cache.move_to_end(cache_key)
                     ms = 1e3 * (time.time() - t0)
                     blobs.append(blob)
                     out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
                                 "bytes": len(raw)})
-                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows{cap_tag}) in {ms:.0f} ms (cached)")
+                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows{cap_tag}) in {ms:.0f} ms ({cache_src})")
                     continue
                 did_cuda = True
                 patches, types, grid = measure(raw, max_n_token=adaptive_cap) if adaptive_cap is not None else measure(raw)
@@ -484,7 +612,9 @@ def handle(req):
                 rows = span.shape[0]
                 del patches, types, span
                 hash_u64 = _image_hash_u64(h, g)
-                _cache_put(cache_key, (rows, hash_u64, g, blob))
+                entry = (rows, hash_u64, g, blob)
+                _cache_put(cache_key, entry)
+                _disk_cache_put(cache_key, entry)
                 blobs.append(blob)
                 out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
                             "bytes": len(raw)})
